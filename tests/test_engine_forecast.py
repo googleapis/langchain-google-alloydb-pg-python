@@ -50,11 +50,37 @@ def get_env_var(key: str, desc: str) -> str:
     return v
 
 
+FORECAST_SCALE_UP_MAX_ATTEMPTS = 6
+FORECAST_SCALE_UP_RETRY_DELAY_SECONDS = 15
+
+
+def _is_model_scale_up_error(exc: sqlalchemy.exc.DBAPIError) -> bool:
+    """Return True if exc is a transient Vertex AI scale-up-from-zero 429 error."""
+    detail = f"{exc} {getattr(exc, 'orig', '')}".lower()
+    return (
+        "model is not yet ready for inference" in detail
+        or "scale-up from zero" in detail
+    )
+
+
 async def acall(engine: AlloyDBEngine, api: str, *args: Any, **kwargs: Any) -> Any:
-    """Call aforecast directly, or the sync forecast from a worker thread."""
-    if api == "forecast":
-        return await asyncio.to_thread(engine.forecast, *args, **kwargs)
-    return await engine.aforecast(*args, **kwargs)
+    """Call aforecast directly, or the sync forecast from a worker thread.
+
+    Retries transient Vertex AI scale-up-from-zero 429 errors when calling a
+    cold forecasting endpoint.
+    """
+    for attempt in range(1, FORECAST_SCALE_UP_MAX_ATTEMPTS + 1):
+        try:
+            if api == "forecast":
+                return await asyncio.to_thread(engine.forecast, *args, **kwargs)
+            return await engine.aforecast(*args, **kwargs)
+        except sqlalchemy.exc.DBAPIError as exc:
+            if (
+                attempt == FORECAST_SCALE_UP_MAX_ATTEMPTS
+                or not _is_model_scale_up_error(exc)
+            ):
+                raise
+            await asyncio.sleep(FORECAST_SCALE_UP_RETRY_DELAY_SECONDS)
 
 
 # The ts_forecasting model the success tests call. It must be registered on
@@ -402,7 +428,9 @@ class TestEngineForecast:
         numpy scalars, pass client-side validation and the driver, and return
         exactly horizon forecast rows. The model's endpoint must be deployed
         with a maximum horizon of at least 128."""
-        results = await engine.aforecast(
+        results = await acall(
+            engine,
+            "aforecast",
             FORECAST_MODEL_ID,
             timestamp_column="ts",
             data_column="val",
