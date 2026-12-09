@@ -27,7 +27,6 @@ import pytest
 import pytest_asyncio
 import sqlalchemy.exc
 from sqlalchemy import text
-from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 
 from langchain_google_alloydb_pg import AlloyDBEngine, AlloyDBModelManager
 
@@ -143,13 +142,12 @@ FORECAST_WARMUP_RETRY_DELAY_SECONDS = 15.0
 def _is_scale_up_from_zero_error(exc: sqlalchemy.exc.DBAPIError) -> bool:
     """Return True when AlloyDB reports a Vertex AI 429 scale-up-from-zero error."""
     orig = exc.orig
-    if orig is None:
+    if getattr(orig, "sqlstate", None) != FORECAST_RESOURCE_EXHAUSTED_SQLSTATE:
         return False
-    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-    if sqlstate != FORECAST_RESOURCE_EXHAUSTED_SQLSTATE:
-        return False
+    # SQLAlchemy 2.1 exposes the server's DETAIL as orig.detail. SQLAlchemy 2.0,
+    # which CI installs, only includes it in str(orig).
     detail = getattr(orig, "detail", None) or str(orig)
-    return FORECAST_SCALE_UP_MARKER in detail.lower()
+    return FORECAST_SCALE_UP_MARKER in detail
 
 
 async def _await_forecast_warmup(
@@ -163,8 +161,10 @@ async def _await_forecast_warmup(
     """Retry a forecasting call while a scale-to-zero endpoint boots.
 
     Retries only when AlloyDB returns a Vertex AI HTTP 429 scale-up-from-zero
-    error (SQLSTATE GAV08). Any other DBAPIError, or a scale-up that exceeds
-    timeout_seconds, is re-raised unchanged.
+    error (SQLSTATE GAV08). Any other DBAPIError is re-raised unchanged. The
+    deadline is checked between attempts, so the last attempt can run past
+    timeout_seconds by up to one server-side retry budget before its error is
+    re-raised.
     """
     deadline = monotonic() + timeout_seconds
     while True:
@@ -659,28 +659,10 @@ def test_forecast_conf_level_required(api):
         forecast_signature(api).bind("m", **kwargs)
 
 
-class _PostgresError(Exception):
-    """Minimal exception carrying the sqlstate and detail attributes of asyncpg errors."""
+# The primary message AlloyDB sends with SQLSTATE GAV08.
+RESOURCE_EXHAUSTED_MESSAGE = "Resource exhausted while processing the prediction call."
 
-    def __init__(
-        self, sqlstate: str, message: str, detail: Optional[str] = None
-    ) -> None:
-        super().__init__(message)
-        self.sqlstate = sqlstate
-        self.detail = detail
-
-
-def _make_dbapi_error(
-    sqlstate: str,
-    detail: Optional[str],
-    message: str = "Resource exhausted while processing the prediction call.",
-) -> sqlalchemy.exc.DBAPIError:
-    """Build a DBAPIError wrapping an asyncpg-shaped driver error."""
-    pg_err = _PostgresError(sqlstate, message, detail)
-    orig = AsyncAdapt_asyncpg_dbapi.Error(message, pg_err)
-    return sqlalchemy.exc.DBAPIError("SELECT * FROM google_ml.forecast(...)", {}, orig)
-
-
+# The DETAIL AlloyDB sends with it while the endpoint scales up from zero.
 SCALE_UP_DETAIL = (
     'ResourceExhausted: status code: 429, message "Model is not yet ready for '
     "inference. Please wait while model completes scale-up from zero, then try "
@@ -688,13 +670,56 @@ SCALE_UP_DETAIL = (
 )
 
 
+class _DriverError(Exception):
+    """Stands in for the driver error that SQLAlchemy puts on DBAPIError.orig."""
+
+    def __init__(
+        self, sqlstate: str, message: str, detail: Optional[str] = None
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        if detail is not None:
+            self.detail = detail
+
+
+def _make_dbapi_error(
+    sqlstate: str, message: str, detail: Optional[str] = None
+) -> sqlalchemy.exc.DBAPIError:
+    """A DBAPIError whose orig has the given sqlstate, message and detail."""
+    return sqlalchemy.exc.DBAPIError(
+        "SELECT * FROM google_ml.forecast(...)",
+        {},
+        _DriverError(sqlstate, message, detail),
+    )
+
+
 @pytest.mark.parametrize(
     "exc, expected",
     [
-        (_make_dbapi_error("GAV08", SCALE_UP_DETAIL), True),
-        (_make_dbapi_error("GAV08", None, message=SCALE_UP_DETAIL), True),
-        (_make_dbapi_error("GAV08", "Quota exceeded for quota metric"), False),
-        (_make_dbapi_error("P0001", SCALE_UP_DETAIL), False),
+        # SQLAlchemy 2.1 sets orig.detail.
+        (
+            _make_dbapi_error("GAV08", RESOURCE_EXHAUSTED_MESSAGE, SCALE_UP_DETAIL),
+            True,
+        ),
+        # SQLAlchemy 2.0 has no orig.detail and puts the DETAIL in str(orig).
+        (
+            _make_dbapi_error(
+                "GAV08", f"{RESOURCE_EXHAUSTED_MESSAGE}\nDETAIL:  {SCALE_UP_DETAIL}"
+            ),
+            True,
+        ),
+        (
+            _make_dbapi_error(
+                "GAV08", RESOURCE_EXHAUSTED_MESSAGE, "ResourceExhausted: Quota exceeded"
+            ),
+            False,
+        ),
+        (
+            _make_dbapi_error(
+                "P0001", "Model does not exist for model_id: x", SCALE_UP_DETAIL
+            ),
+            False,
+        ),
         (_make_dbapi_error("GAV07", "Permission denied"), False),
         (
             sqlalchemy.exc.DBAPIError("SELECT 1", {}, RuntimeError("boom")),
@@ -720,7 +745,9 @@ async def test_await_forecast_warmup_retries_until_ready() -> None:
         nonlocal attempts
         attempts += 1
         if attempts < 3:
-            raise _make_dbapi_error("GAV08", SCALE_UP_DETAIL)
+            raise _make_dbapi_error(
+                "GAV08", RESOURCE_EXHAUSTED_MESSAGE, SCALE_UP_DETAIL
+            )
 
     async def fake_sleep(seconds: float) -> None:
         nonlocal now
@@ -772,7 +799,9 @@ async def test_await_forecast_warmup_reraises_after_timeout() -> None:
     now = 0.0
     attempts = 0
     sleeps: list[float] = []
-    scale_up_error = _make_dbapi_error("GAV08", SCALE_UP_DETAIL)
+    scale_up_error = _make_dbapi_error(
+        "GAV08", RESOURCE_EXHAUSTED_MESSAGE, SCALE_UP_DETAIL
+    )
 
     async def call() -> None:
         nonlocal attempts, now
