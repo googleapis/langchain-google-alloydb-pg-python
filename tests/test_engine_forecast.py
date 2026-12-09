@@ -16,15 +16,18 @@ import asyncio
 import inspect
 import os
 import re
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import pytest
 import pytest_asyncio
 import sqlalchemy.exc
 from sqlalchemy import text
+from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 
 from langchain_google_alloydb_pg import AlloyDBEngine, AlloyDBModelManager
 
@@ -122,6 +125,59 @@ SOURCE_ERRORS = {"42P01", "3F000", "42602", "42703"}
 
 # Largest value of a PostgreSQL integer (int4) column or parameter.
 MAX_INT32 = 2**31 - 1
+
+# SQLSTATE AlloyDB returns when the Vertex AI prediction endpoint reports
+# ResourceExhausted (HTTP 429), including during scale-up from zero.
+FORECAST_RESOURCE_EXHAUSTED_SQLSTATE = "GAV08"
+
+# Substring in the Vertex AI 429 detail message while a scale-to-zero endpoint
+# is booting its replica.
+FORECAST_SCALE_UP_MARKER = "scale-up from zero"
+
+# Maximum time to wait for a scale-to-zero forecasting endpoint to become
+# ready, and the pause between attempts after a call exhausts server retries.
+FORECAST_WARMUP_TIMEOUT_SECONDS = 900.0
+FORECAST_WARMUP_RETRY_DELAY_SECONDS = 15.0
+
+
+def _is_scale_up_from_zero_error(exc: sqlalchemy.exc.DBAPIError) -> bool:
+    """Return True when AlloyDB reports a Vertex AI 429 scale-up-from-zero error."""
+    orig = exc.orig
+    if orig is None:
+        return False
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate != FORECAST_RESOURCE_EXHAUSTED_SQLSTATE:
+        return False
+    detail = getattr(orig, "detail", None) or str(orig)
+    return FORECAST_SCALE_UP_MARKER in detail.lower()
+
+
+async def _await_forecast_warmup(
+    call: Callable[[], Awaitable[Any]],
+    *,
+    timeout_seconds: float = FORECAST_WARMUP_TIMEOUT_SECONDS,
+    retry_delay_seconds: float = FORECAST_WARMUP_RETRY_DELAY_SECONDS,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Retry a forecasting call while a scale-to-zero endpoint boots.
+
+    Retries only when AlloyDB returns a Vertex AI HTTP 429 scale-up-from-zero
+    error (SQLSTATE GAV08). Any other DBAPIError, or a scale-up that exceeds
+    timeout_seconds, is re-raised unchanged.
+    """
+    deadline = monotonic() + timeout_seconds
+    while True:
+        try:
+            await call()
+            return
+        except sqlalchemy.exc.DBAPIError as exc:
+            if not _is_scale_up_from_zero_error(exc):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            await sleep(min(retry_delay_seconds, remaining))
 
 
 @pytest.mark.asyncio
@@ -223,6 +279,21 @@ class TestEngineForecast:
         yield model_id
         await model_manager.adrop_model(model_id)
 
+    @pytest_asyncio.fixture(scope="class")
+    async def warm_forecast_model(self, engine, ts_table):
+        """Wait for a scale-to-zero forecasting endpoint to finish scaling up."""
+        await _await_forecast_warmup(
+            lambda: engine.aforecast(
+                FORECAST_MODEL_ID,
+                timestamp_column="ts",
+                data_column="val",
+                horizon=1,
+                conf_level=0.8,
+                table_name=ts_table,
+            )
+        )
+
+    @pytest.mark.usefixtures("warm_forecast_model")
     @pytest.mark.parametrize("api", ["aforecast", "forecast"])
     @pytest.mark.parametrize("source", TS_TABLE_SOURCES)
     async def test_forecast(self, engine, ts_table, api, source):
@@ -322,6 +393,7 @@ class TestEngineForecast:
         assert "forecast_live_ts_" not in str(orig), orig
         assert "Model does not exist" not in str(orig), orig
 
+    @pytest.mark.usefixtures("warm_forecast_model")
     @pytest.mark.parametrize("api", ["aforecast", "forecast"])
     @pytest.mark.parametrize("source", ["mixed_case_schema_and_table", "query"])
     async def test_forecast_mixed_case_source(
@@ -387,6 +459,7 @@ class TestEngineForecast:
         assert getattr(orig, "sqlstate", None) == sqlstate, orig
         assert "does not exist" in str(orig), orig
 
+    @pytest.mark.usefixtures("warm_forecast_model")
     @pytest.mark.parametrize(
         "horizon, conf_level",
         [
@@ -584,3 +657,142 @@ def test_forecast_conf_level_required(api):
     kwargs = {k: v for k, v in VALID_KWARGS.items() if k != "conf_level"}
     with pytest.raises(TypeError, match="conf_level"):
         forecast_signature(api).bind("m", **kwargs)
+
+
+class _PostgresError(Exception):
+    """Minimal exception carrying the sqlstate and detail attributes of asyncpg errors."""
+
+    def __init__(
+        self, sqlstate: str, message: str, detail: Optional[str] = None
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.detail = detail
+
+
+def _make_dbapi_error(
+    sqlstate: str,
+    detail: Optional[str],
+    message: str = "Resource exhausted while processing the prediction call.",
+) -> sqlalchemy.exc.DBAPIError:
+    """Build a DBAPIError wrapping an asyncpg-shaped driver error."""
+    pg_err = _PostgresError(sqlstate, message, detail)
+    orig = AsyncAdapt_asyncpg_dbapi.Error(message, pg_err)
+    return sqlalchemy.exc.DBAPIError("SELECT * FROM google_ml.forecast(...)", {}, orig)
+
+
+SCALE_UP_DETAIL = (
+    'ResourceExhausted: status code: 429, message "Model is not yet ready for '
+    "inference. Please wait while model completes scale-up from zero, then try "
+    'your request again.": retry budget exhausted (15 attempts)'
+)
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        (_make_dbapi_error("GAV08", SCALE_UP_DETAIL), True),
+        (_make_dbapi_error("GAV08", None, message=SCALE_UP_DETAIL), True),
+        (_make_dbapi_error("GAV08", "Quota exceeded for quota metric"), False),
+        (_make_dbapi_error("P0001", SCALE_UP_DETAIL), False),
+        (_make_dbapi_error("GAV07", "Permission denied"), False),
+        (
+            sqlalchemy.exc.DBAPIError("SELECT 1", {}, RuntimeError("boom")),
+            False,
+        ),
+    ],
+)
+def test_is_scale_up_from_zero_error(
+    exc: sqlalchemy.exc.DBAPIError, expected: bool
+) -> None:
+    """Only GAV08 errors reporting a Vertex AI scale-up from zero match."""
+    assert _is_scale_up_from_zero_error(exc) is expected
+
+
+@pytest.mark.asyncio
+async def test_await_forecast_warmup_retries_until_ready() -> None:
+    """Scale-up-from-zero errors are retried until the endpoint responds."""
+    now = 0.0
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def call() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise _make_dbapi_error("GAV08", SCALE_UP_DETAIL)
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    await _await_forecast_warmup(
+        call,
+        timeout_seconds=100.0,
+        retry_delay_seconds=15.0,
+        monotonic=lambda: now,
+        sleep=fake_sleep,
+    )
+    assert attempts == 3
+    assert sleeps == [15.0, 15.0]
+
+
+@pytest.mark.asyncio
+async def test_await_forecast_warmup_reraises_other_errors_immediately() -> None:
+    """Errors other than scale-up from zero are not retried."""
+    attempts = 0
+    sleeps: list[float] = []
+    other_error = _make_dbapi_error("P0001", "Model does not exist for model_id: x")
+
+    async def call() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise other_error
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    with pytest.raises(sqlalchemy.exc.DBAPIError) as exc_info:
+        await _await_forecast_warmup(
+            call,
+            timeout_seconds=100.0,
+            retry_delay_seconds=15.0,
+            monotonic=lambda: 0.0,
+            sleep=fake_sleep,
+        )
+    assert exc_info.value is other_error
+    assert attempts == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_await_forecast_warmup_reraises_after_timeout() -> None:
+    """Re-raises the scale-up error once the warm-up timeout expires."""
+    now = 0.0
+    attempts = 0
+    sleeps: list[float] = []
+    scale_up_error = _make_dbapi_error("GAV08", SCALE_UP_DETAIL)
+
+    async def call() -> None:
+        nonlocal attempts, now
+        attempts += 1
+        now += 10.0
+        raise scale_up_error
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    with pytest.raises(sqlalchemy.exc.DBAPIError) as exc_info:
+        await _await_forecast_warmup(
+            call,
+            timeout_seconds=25.0,
+            retry_delay_seconds=15.0,
+            monotonic=lambda: now,
+            sleep=fake_sleep,
+        )
+    assert exc_info.value is scale_up_error
+    assert attempts == 2
+    assert sleeps == [15.0]
