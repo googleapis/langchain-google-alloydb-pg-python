@@ -13,9 +13,8 @@
 # limitations under the License.
 
 import os
-import re
 import uuid
-from typing import Any, List, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, List, Literal, Optional, Sequence, Tuple
 
 import pytest
 import pytest_asyncio
@@ -28,7 +27,6 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
     ToolCall,
-    ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableConfig
@@ -37,6 +35,7 @@ from langgraph.checkpoint.base import (
     CheckpointMetadata,
     create_checkpoint,
     empty_checkpoint,
+    get_checkpoint_metadata,
 )
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.prebuilt import (  # type: ignore
@@ -80,31 +79,6 @@ checkpoint: Checkpoint = {
     },
     "updated_channels": [],
 }
-
-
-class AnyStr(str):
-    def __init__(self, prefix: Union[str, re.Pattern] = "") -> None:
-        super().__init__()
-        self.prefix = prefix
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, str) and (
-            (
-                other.startswith(self.prefix)
-                if isinstance(self.prefix, str)
-                else bool(self.prefix.match(other))
-            )
-        )
-
-    def __hash__(self) -> int:
-        return hash((str(self), self.prefix))
-
-
-def _AnyIdToolMessage(**kwargs: Any) -> ToolMessage:
-    """Create a tool message with an any id field."""
-    message = ToolMessage(**kwargs)
-    message.id = AnyStr()
-    return message
 
 
 async def aexecute(engine: AlloyDBEngine, query: str) -> None:
@@ -297,11 +271,15 @@ async def test_checkpoint_alist(
     assert len(search_results_1) == 1
     print(metadata[0])
     print(search_results_1[0].metadata)
-    assert search_results_1[0].metadata == metadata[0]
+    assert search_results_1[0].metadata == get_checkpoint_metadata(
+        configs[1], metadata[0]
+    )
 
     search_results_2 = [c async for c in checkpointer.alist(None, filter=query_2)]
     assert len(search_results_2) == 1
-    assert search_results_2[0].metadata == metadata[1]
+    assert search_results_2[0].metadata == get_checkpoint_metadata(
+        configs[2], metadata[1]
+    )
 
     search_results_3 = [c async for c in checkpointer.alist(None, filter=query_3)]
     assert len(search_results_3) == 3
@@ -367,22 +345,15 @@ async def test_checkpoint_with_agent(
     expected_response = {"messages": inputs + [AIMessage(content="hi?", id="0")]}
     assert response == expected_response
 
-    def _AnyIdHumanMessage(**kwargs: Any) -> HumanMessage:
-        """Create a human message with an any id field."""
-        message = HumanMessage(**kwargs)
-        message.id = AnyStr()
-        return message
-
     saved = await checkpointer.aget_tuple(thread)
     assert saved is not None
-    assert (
-        _AnyIdHumanMessage(content="hi?")
-        in saved.checkpoint["channel_values"]["messages"]
-    )
-    assert (
-        AIMessage(content="hi?", id="0")
-        in saved.checkpoint["channel_values"]["messages"]
-    )
+    saved_messages = saved.checkpoint["channel_values"]["messages"]
+    assert len(saved_messages) == 2
+    assert isinstance(saved_messages[0], HumanMessage)
+    assert isinstance(saved_messages[0].id, str) and saved_messages[0].id
+    assert saved_messages[0] == HumanMessage(content="hi?", id=saved_messages[0].id)
+    assert saved_messages[1] == AIMessage(content="hi?", id="0")
+    assert saved_messages == response["messages"]
     assert saved.metadata == {
         "parents": {},
         "source": "loop",
@@ -404,7 +375,10 @@ async def test_checkpoint_aget_tuple(
 
     # Matching checkpoint
     search_results_1 = await checkpointer.aget_tuple(new_config)
-    assert search_results_1.metadata == metadata[0]  # type: ignore
+    assert search_results_1 is not None
+    assert search_results_1.metadata == get_checkpoint_metadata(
+        configs[1], metadata[0]
+    )  # type: ignore
 
     # No matching checkpoint
     assert await checkpointer.aget_tuple(configs[0]) is None
