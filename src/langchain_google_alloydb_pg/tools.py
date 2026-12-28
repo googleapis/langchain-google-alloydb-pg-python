@@ -348,9 +348,10 @@ class AlloyDBIfTool(BaseTool):
         return bool(value)
 
 
-# Valid output_mode values for google_ml.classify
-# (https://cloud.google.com/alloydb/docs/ai/classify-text).
+# Valid output_mode values and 2D category entry size ([label, description])
+# for google_ml.classify (https://cloud.google.com/alloydb/docs/ai/classify-text).
 _CLASSIFY_OUTPUT_MODES = ("single", "multi")
+_CATEGORY_PAIR_LENGTH = 2
 _CategoriesType = Union[list[str], list[list[str]]]
 
 
@@ -370,7 +371,7 @@ def _check_categories(
     if all(isinstance(item, list) for item in value):
         for pair in value:
             if isinstance(pair, list):
-                if len(pair) != 2:
+                if len(pair) != _CATEGORY_PAIR_LENGTH:
                     raise ValueError(
                         "Each category entry in a 2D list must be a [label, description] pair."
                     )

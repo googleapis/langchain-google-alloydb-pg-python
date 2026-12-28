@@ -542,7 +542,7 @@ class TestAlloyDBClassifyTool:
         )
         with pytest.raises(DBAPIError) as exc_info:
             await tool.ainvoke({"content": self.CONTENT})
-        assert getattr(exc_info.value.orig, "sqlstate", None) is not None
+        assert UNKNOWN_MODEL_ID in str(exc_info.value.orig)
 
     async def test_null_result_raises(self, engine, classify_tool, null_model_id):
         tool = AlloyDBClassifyTool(
