@@ -27,6 +27,7 @@ from .engine import AlloyDBEngine
 from .loader import AlloyDBDocumentSaver, AlloyDBLoader
 from .model_manager import AlloyDBModel, AlloyDBModelManager
 from .tools import (
+    AlloyDBClassifyTool,
     AlloyDBIfTool,
     AlloyDBSentimentTool,
     AlloyDBSummaryTool,
@@ -50,6 +51,7 @@ __all__ = [
     "AlloyDBSentimentTool",
     "AlloyDBSummaryTool",
     "AlloyDBIfTool",
+    "AlloyDBClassifyTool",
     "AlloyDBToolError",
     "HybridSearchConfig",
     "reciprocal_rank_fusion",

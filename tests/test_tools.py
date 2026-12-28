@@ -26,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from langchain_google_alloydb_pg import (
+    AlloyDBClassifyTool,
     AlloyDBEngine,
     AlloyDBIfTool,
     AlloyDBSentimentTool,
@@ -34,6 +35,7 @@ from langchain_google_alloydb_pg import (
 )
 from langchain_google_alloydb_pg.tools import (
     AlloyDBIfInput,
+    ClassifyInput,
     SentimentInput,
     SummaryInput,
     _afetch_scalar,
@@ -449,3 +451,124 @@ class TestAlloyDBIfTool:
         with pytest.raises(ValidationError, match="model_id must be a non-empty"):
             AlloyDBIfTool(engine=engine, model_id="   ")
         assert AlloyDBIfInput(condition=" is valid? ").condition == " is valid? "
+
+
+@pytest.mark.asyncio
+class TestAlloyDBClassifyTool:
+    CONTENT = "This is a sales report for Q1."
+    CATEGORIES = ["Report", "Invoice", "Memo"]
+
+    @pytest_asyncio.fixture(scope="module")
+    async def classify_tool(self, engine):
+        return await available_tool(
+            engine,
+            AlloyDBClassifyTool(engine=engine, categories=self.CATEGORIES),
+            {"content": self.CONTENT},
+            [AI_QUERY_ENGINE_FLAG, PREVIEW_AI_FUNCTIONS_FLAG],
+        )
+
+    async def test_metadata(self, engine):
+        tool = AlloyDBClassifyTool(engine=engine)
+        assert tool.name == "alloydb_classify_tool"
+        assert "classify" in tool.description.lower()
+        assert tool.args_schema is ClassifyInput
+        assert list(tool.args) == ["content", "categories"]
+        assert tool.handle_tool_error is False
+        assert tool.categories is None
+        assert tool.output_mode is None
+        assert tool.examples is None
+        assert tool.model_id is None
+
+    async def test_invoke(self, classify_tool):
+        assert classify_tool.invoke({"content": self.CONTENT}) == "Report"
+        result = await asyncio.to_thread(
+            classify_tool.invoke, {"content": self.CONTENT}
+        )
+        assert result == "Report"
+
+    async def test_ainvoke(self, engine, classify_tool):
+        assert await classify_tool.ainvoke({"content": self.CONTENT}) == "Report"
+        tool = AlloyDBClassifyTool(engine=engine)
+        result = await tool.ainvoke(
+            {"content": self.CONTENT, "categories": self.CATEGORIES}
+        )
+        assert result == "Report"
+
+    async def test_multi_output_mode(self, engine, classify_tool):
+        tool = AlloyDBClassifyTool(
+            engine=engine,
+            categories=[
+                ["politics", "Questions about politics"],
+                ["technology", "Questions about technology"],
+                ["security", "Questions about security"],
+            ],
+            output_mode="multi",
+        )
+        result = await tool.ainvoke(
+            {
+                "content": (
+                    "The government announced new regulations on AI development,"
+                    " citing both economic opportunities and potential security risks."
+                )
+            }
+        )
+        labels = {label.strip() for label in result.split(",")}
+        assert labels.issubset({"politics", "technology", "security"})
+        assert "technology" in labels
+
+    async def test_examples(self, engine, classify_tool):
+        tool = AlloyDBClassifyTool(
+            engine=engine,
+            categories=["policy", "shipping", "payment", "other"],
+            examples=(
+                '[{"input": "When will my order arrive?", "output": "shipping"},'
+                ' {"input": "What is the warranty on this?", "output": "policy"}]'
+            ),
+        )
+        result = await tool.ainvoke(
+            {"content": "Is this item returnable after 90 days?"}
+        )
+        assert result == "policy"
+
+    async def test_model_id(self, engine, classify_tool):
+        tool = AlloyDBClassifyTool(
+            engine=engine, categories=self.CATEGORIES, model_id=MODEL_ID
+        )
+        assert await ainvoke_with_model_id(tool, {"content": self.CONTENT}) == "Report"
+
+    async def test_unknown_model_id_raises(self, engine, classify_tool):
+        tool = AlloyDBClassifyTool(
+            engine=engine, categories=self.CATEGORIES, model_id=UNKNOWN_MODEL_ID
+        )
+        with pytest.raises(DBAPIError) as exc_info:
+            await tool.ainvoke({"content": self.CONTENT})
+        assert getattr(exc_info.value.orig, "sqlstate", None) is not None
+
+    async def test_null_result_raises(self, engine, classify_tool, null_model_id):
+        tool = AlloyDBClassifyTool(
+            engine=engine, categories=self.CATEGORIES, model_id=null_model_id
+        )
+        with pytest.raises(AlloyDBToolError, match="returned NULL"):
+            await tool.ainvoke({"content": self.CONTENT})
+
+    async def test_input_validation(self, engine):
+        tool = AlloyDBClassifyTool(engine=engine)
+        with pytest.raises(ValidationError, match="content must be a non-empty"):
+            await tool.ainvoke({"content": "   "})
+        with pytest.raises(ValidationError, match="categories must be a non-empty"):
+            ClassifyInput(content="valid", categories=[])
+        with pytest.raises(ValidationError, match="categories entry must be"):
+            ClassifyInput(content="valid", categories=["   "])
+        with pytest.raises(ValidationError, match="2D list"):
+            ClassifyInput(content="valid", categories=[["only_one"]])
+        with pytest.raises(ValidationError, match="output_mode must be one of"):
+            AlloyDBClassifyTool(engine=engine, output_mode="invalid")
+        with pytest.raises(ValidationError, match="examples must be a non-empty"):
+            AlloyDBClassifyTool(engine=engine, examples="   ")
+        with pytest.raises(ValidationError, match="model_id must be a non-empty"):
+            AlloyDBClassifyTool(engine=engine, model_id="   ")
+        with pytest.raises(ValueError, match="categories must be provided"):
+            await tool.ainvoke({"content": self.CONTENT})
+        assert (
+            ClassifyInput(content="  x  ", categories=[" Report "]).content == "  x  "
+        )

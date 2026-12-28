@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import asyncio
-from typing import Any, Optional, Type
+from typing import Any, Optional, Type, Union
 
 from langchain_core.callbacks import (
     AsyncCallbackManagerForToolRun,
@@ -346,3 +346,188 @@ class AlloyDBIfTool(BaseTool):
             "AlloyDB AI google_ml.if returned NULL (evaluation ambiguous or failed).",
         )
         return bool(value)
+
+
+# Valid output_mode values for google_ml.classify
+# (https://cloud.google.com/alloydb/docs/ai/classify-text).
+_CLASSIFY_OUTPUT_MODES = ("single", "multi")
+_CategoriesType = Union[list[str], list[list[str]]]
+
+
+def _check_categories(
+    value: Optional[_CategoriesType],
+) -> Optional[_CategoriesType]:
+    """Reject an empty category list or any blank category entry."""
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("categories must be a non-empty list.")
+    if all(isinstance(item, str) for item in value):
+        for item in value:
+            if isinstance(item, str):
+                _check_text(item, "categories entry")
+        return value
+    if all(isinstance(item, list) for item in value):
+        for pair in value:
+            if isinstance(pair, list):
+                if len(pair) != 2:
+                    raise ValueError(
+                        "Each category entry in a 2D list must be a [label, description] pair."
+                    )
+                _check_text(pair[0], "category label")
+                _check_text(pair[1], "category description")
+        return value
+    raise ValueError(
+        "categories must be a list of labels or a list of [label, description] pairs."
+    )
+
+
+def _check_output_mode(value: Optional[str]) -> Optional[str]:
+    """Reject unsupported output_mode values."""
+    if value is None:
+        return None
+    if value not in _CLASSIFY_OUTPUT_MODES:
+        raise ValueError(
+            f"output_mode must be one of {_CLASSIFY_OUTPUT_MODES}, got {value!r}."
+        )
+    return value
+
+
+class ClassifyInput(BaseModel):
+    """Input for AlloyDBClassifyTool."""
+
+    content: str = Field(
+        description="The text content to classify.",
+        min_length=1,
+    )
+    categories: Optional[_CategoriesType] = Field(
+        default=None,
+        description=(
+            "Optional list of category labels or [label, description] pairs."
+            " Overrides categories configured on the tool."
+        ),
+    )
+
+    @field_validator("content")
+    @classmethod
+    def check_content(cls, v: str) -> str:
+        return _check_text(v, "content")
+
+    @field_validator("categories")
+    @classmethod
+    def check_categories(
+        cls, v: Optional[_CategoriesType]
+    ) -> Optional[_CategoriesType]:
+        return _check_categories(v)
+
+
+class AlloyDBClassifyTool(BaseTool):
+    """Classifies text into predefined categories with ``google_ml.classify``.
+
+    Requires AlloyDB running PostgreSQL 18 or higher with
+    ``google_ml_integration`` 1.6.1 or later and the
+    ``google_ml_integration.enable_ai_query_engine`` database flag. Like any
+    LangChain tool, call it with ``invoke`` / ``ainvoke`` or give it to an
+    agent:
+
+    .. code-block:: python
+
+        tool = AlloyDBClassifyTool(
+            engine=engine, categories=["Report", "Invoice", "Memo"]
+        )
+        tool.invoke({"content": "This is a sales report for Q1."})  # "Report"
+
+    ``categories`` can be set on the tool or passed per call. A per-call value
+    replaces the tool's categories. ``model_id`` works as in
+    :class:`AlloyDBSentimentTool`. If the function returns NULL, the tool
+    raises :class:`AlloyDBToolError`.
+    """
+
+    name: str = "alloydb_classify_tool"
+    description: str = (
+        "Classify a given text into one or more predefined categories. Useful"
+        " for topic classification, intent recognition, or routing."
+    )
+    args_schema: Type[BaseModel] = ClassifyInput
+    engine: AlloyDBEngine
+    categories: Optional[_CategoriesType] = None
+    output_mode: Optional[str] = None
+    examples: Optional[str] = None
+    model_id: Optional[str] = None
+
+    @field_validator("categories")
+    @classmethod
+    def check_categories(
+        cls, v: Optional[_CategoriesType]
+    ) -> Optional[_CategoriesType]:
+        return _check_categories(v)
+
+    @field_validator("output_mode")
+    @classmethod
+    def check_output_mode(cls, v: Optional[str]) -> Optional[str]:
+        return _check_output_mode(v)
+
+    @field_validator("examples")
+    @classmethod
+    def check_examples(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else _check_text(v, "examples")
+
+    @field_validator("model_id")
+    @classmethod
+    def check_model_id(cls, v: Optional[str]) -> Optional[str]:
+        return _check_model_id(v)
+
+    def _run(
+        self,
+        content: str,
+        categories: Optional[_CategoriesType] = None,
+        run_manager: Optional[CallbackManagerForToolRun] = None,
+    ) -> str:
+        """Classify text synchronously. Called by ``invoke`` and ``run``."""
+        _check_engine_loop(self.engine)
+        return self.engine._run_as_sync(self.__aclassify(content, categories))
+
+    async def _arun(
+        self,
+        content: str,
+        categories: Optional[_CategoriesType] = None,
+        run_manager: Optional[AsyncCallbackManagerForToolRun] = None,
+    ) -> str:
+        """Classify text asynchronously. Called by ``ainvoke`` and ``arun``."""
+        return await self.engine._run_as_async(self.__aclassify(content, categories))
+
+    async def __aclassify(
+        self, content: str, categories: Optional[_CategoriesType]
+    ) -> str:
+        resolved_categories = categories if categories is not None else self.categories
+        if not resolved_categories:
+            raise ValueError(
+                "categories must be provided either on the tool or in the input."
+            )
+        query = (
+            "SELECT google_ml.classify("
+            "input => CAST(:content AS TEXT), "
+            "categories => CAST(:categories AS TEXT[])"
+        )
+        params: dict[str, Any] = {
+            "content": content,
+            "categories": resolved_categories,
+        }
+        if self.examples is not None:
+            query += ", examples => CAST(:examples AS TEXT)"
+            params["examples"] = self.examples
+        if self.output_mode is not None:
+            query += ", output_mode => CAST(:output_mode AS VARCHAR)"
+            params["output_mode"] = self.output_mode
+        if self.model_id is not None:
+            query += ", model_id => CAST(:model_id AS VARCHAR)"
+            params["model_id"] = self.model_id
+        query += ")"
+        value = await _afetch_scalar(
+            self.engine,
+            query,
+            params,
+            "AlloyDB AI text classification returned NULL: the model's reply "
+            "did not match any category.",
+        )
+        return str(value)
